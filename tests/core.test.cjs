@@ -8,6 +8,7 @@ const {
   emptyBaseline,
   buildManifest,
 } = require("../dist/core.cjs");
+const { SelfWriteGuard } = require("../dist/core.cjs");
 
 const IGNORE = { configDir: ".obsidian", selfPluginId: "lan-sync" };
 
@@ -15,6 +16,16 @@ test("路径规范化：反斜杠、前导斜杠、末尾斜杠", () => {
   assert.equal(normalizeVaultPath(".\\notes\\a.md"), "notes/a.md");
   assert.equal(normalizeVaultPath("/notes/a.md"), "notes/a.md");
   assert.equal(normalizeVaultPath("notes/a.md/"), "notes/a.md");
+});
+
+test("自写守卫：忽略自己写盘的事件（含新建父目录），过期后恢复", () => {
+  const guard = new SelfWriteGuard(1000);
+  guard.mark(["notes/a.md"], 0);
+  assert.equal(guard.isSelfWrite("notes/a.md", 500), true, "自己写的文件应被忽略");
+  assert.equal(guard.isSelfWrite("notes", 500), true, "新建父目录的 create 事件也应被忽略");
+  assert.equal(guard.isSelfWrite("notes/b.md", 500), false, "同目录其它文件是真实编辑，不能忽略");
+  assert.equal(guard.isSelfWrite("other.md", 500), false);
+  assert.equal(guard.isSelfWrite("notes/a.md", 1000), false, "超过忽略窗口后不再忽略");
 });
 
 test("忽略规则：git/trash/工作区/本插件自身", () => {

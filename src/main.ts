@@ -28,7 +28,8 @@ import { HttpRemote, type SyncRemote } from "./net/remote";
 import { createWebDavRemote } from "./net/webdav";
 import type { RemoteCacheEntry } from "./net/webdav-protocol";
 import type { IgnoreConfig } from "./core/ignore";
-import { isIgnored } from "./core/ignore";
+import { isIgnored, normalizeVaultPath } from "./core/ignore";
+import { SelfWriteGuard } from "./core/self-write";
 
 export default class LanSyncPlugin extends Plugin {
   settings!: LanSyncSettings;
@@ -53,6 +54,8 @@ export default class LanSyncPlugin extends Plugin {
   private localHashCache = new Map<string, HashCacheEntry>();
   /** 远端（WebDAV）哈希缓存（ETag 令牌 → sha256） */
   private remoteHashCache = new Map<string, RemoteCacheEntry>();
+  /** 本插件同步写盘的路径守卫：忽略自己落盘产生的变更事件，避免同步后再触发一次同步 */
+  private selfWriteGuard = new SelfWriteGuard();
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -129,6 +132,8 @@ export default class LanSyncPlugin extends Plugin {
       // 否则「写基线」会再次触发同步，形成自我循环。
       const changedPath = file && typeof file.path === "string" ? file.path : "";
       if (changedPath && isIgnored(changedPath, this.ignoreConfig())) return;
+      // 同步自身写盘产生的事件（含新建父目录）不算用户改动，否则同步后会再触发一次
+      if (changedPath && this.selfWriteGuard.isSelfWrite(changedPath)) return;
       if (this.syncRunning || this.applying) {
         this.pendingAutoSync = true;
         return;
@@ -791,6 +796,7 @@ export default class LanSyncPlugin extends Plugin {
     let resolved = 0;
     for (const conflict of conflicts) {
       try {
+        await this.markLocalWriteTargets([conflict.path, conflictCopyPath(conflict.path)]);
         const res = await applyKeepBothLocalWins(adapter, remote, remote, conflict, baseline, {
           chunkBytes: this.chunkBytes(),
           tmpDir: this.tempDir(),
@@ -824,6 +830,7 @@ export default class LanSyncPlugin extends Plugin {
     const backupFolder = `.trash/lan-sync-backup-${stamp}`;
     for (const conflict of outcome.conflictItems) {
       try {
+        await this.markLocalWriteTargets([conflict.path, conflictCopyPath(conflict.path)]);
         // 会覆盖对端时，先把对端旧版本备份；会覆盖本机时，先备份本机
         if (choice === "remote" || choice === "both") {
           await this.backupFiles([conflict.path], backupFolder);
@@ -865,6 +872,39 @@ export default class LanSyncPlugin extends Plugin {
     outcome.conflictItems = [];
   }
 
+  /**
+   * 标记本次同步将要写盘/删除的本地路径（只包含确实会被新建的父目录），
+   * 其变更事件在短窗口内视为「自身写入」而忽略，避免同步结束后再触发一次同步。
+   */
+  private async markLocalWriteTargets(paths: string[]): Promise<void> {
+    const adapter: any = this.app.vault.adapter;
+    const targets = new Set<string>();
+    const existingDirs = new Set<string>();
+    for (const raw of paths) {
+      const path = normalizeVaultPath(raw || "");
+      if (!path) continue;
+      targets.add(path);
+      // 新建目录会触发 create 事件；只登记当前还不存在的父目录，避免误伤同目录其它文件的真实编辑
+      let dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+      while (dir) {
+        if (existingDirs.has(dir)) break;
+        let exists = true;
+        try {
+          exists = await adapter.exists(dir);
+        } catch {
+          exists = true; // 判定失败就不扩大忽略范围
+        }
+        if (exists) {
+          existingDirs.add(dir);
+          break;
+        }
+        targets.add(dir);
+        dir = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
+      }
+    }
+    this.selfWriteGuard.mark(targets);
+  }
+
   /** 执行同步计划并返回结构化结果；不做任何提示，展示交给 presentOutcome。 */
   private async applySync(
     plan: SyncPlan,
@@ -885,6 +925,8 @@ export default class LanSyncPlugin extends Plugin {
     };
 
     try {
+      // 本方法会下载/覆盖/删除本机文件：先登记这些路径，忽略由此产生的 vault 事件
+      await this.markLocalWriteTargets([...plan.downloads.map((item) => item.path), ...plan.deleteLocal]);
       const remotePathSet = new Set(remoteEntries.map((entry) => entry.path));
       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       const backupFolder = `.trash/lan-sync-backup-${stamp}`;
@@ -1065,6 +1107,8 @@ export default class LanSyncPlugin extends Plugin {
     let remote: SyncRemote | null = null;
     let sessionStarted = false;
     try {
+      // 冲突处理会覆盖原文件/生成副本：同样登记路径，避免触发第二次同步
+      await this.markLocalWriteTargets([conflict.path, conflictCopyPath(conflict.path)]);
       const opened = await this.openRemote();
       remote = opened.remote;
       await remote.startSession();
