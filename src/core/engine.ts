@@ -11,6 +11,8 @@ import { detectConflictMarkers } from "./conflict-markers";
 export interface EngineAdapter extends ManifestAdapter {
   writeBinary(path: string, data: ArrayBuffer): Promise<void>;
   appendBinary?(path: string, data: ArrayBuffer): Promise<void>;
+  /** 可选：把文件 mtime 设为远端 FileEntry.mtime（毫秒）。不支持该能力的适配器会跳过。 */
+  setMtime?(path: string, mtimeMs: number): Promise<void>;
   mkdir(path: string): Promise<void>;
   remove(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
@@ -123,6 +125,16 @@ export async function applyPullPlan(
       } else {
         if (await adapter.exists(item.path)) await adapter.remove(item.path);
         await adapter.rename(tmpPath, item.path);
+      }
+
+      // 下载写盘会使用当前时间；保留远端 mtime 才能让依赖时间戳的备份/索引与两端一致。
+      if (item.mtime > 0 && typeof adapter.setMtime === "function") {
+        try {
+          await adapter.setMtime(item.path, item.mtime);
+        } catch (err: any) {
+          // 不静默掩盖：交由外层按单个文件失败记录；其它文件继续同步。
+          throw new Error(`mtime 回写失败：${(err && err.message) || err}`);
+        }
       }
 
       bytes += received;

@@ -75,6 +75,10 @@ function createNodeAdapter(root) {
     async appendBinary(p, data) {
       fs.appendFileSync(abs(p), Buffer.from(data));
     },
+    async setMtime(p, mtimeMs) {
+      const time = new Date(mtimeMs);
+      fs.utimesSync(abs(p), time, time);
+    },
     async mkdir(p) {
       fs.mkdirSync(abs(p), { recursive: true });
     },
@@ -712,6 +716,7 @@ test("端到端：带冲突标记的远端文件不会被拉到本机", async ()
 test("拉取下载原地覆盖：不删除目标文件（避免 Obsidian 关闭已打开的标签）", async () => {
   const files = new Map();
   const removed = [];
+  const setMtimes = [];
   const toAB = (b) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
   const adapter = {
     async exists(p) { return files.has(p); },
@@ -719,11 +724,13 @@ test("拉取下载原地覆盖：不删除目标文件（避免 Obsidian 关闭�
     async readBinary(p) { return toAB(files.get(p)); },
     async writeBinary(p, data) { files.set(p, Buffer.from(data)); },
     async appendBinary(p, data) { files.set(p, Buffer.concat([files.get(p) || Buffer.alloc(0), Buffer.from(data)])); },
+    async setMtime(p, mtimeMs) { setMtimes.push([p, mtimeMs]); },
     async remove(p) { removed.push(p); files.delete(p); },
     async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
     async mkdir() {},
   };
   const NEW = Buffer.from("NEWDATA3", "utf8"); // 8 bytes
+  const MTIME = 1797579241000;
   const downloader = {
     async downloadFile(_p, size, onChunk) {
       await onChunk({ chunk: toAB(NEW), offset: 0, fileSize: size, fileSha: null });
@@ -732,7 +739,7 @@ test("拉取下载原地覆盖：不删除目标文件（避免 Obsidian 关闭�
   };
   files.set("note.md", Buffer.from("OLDDATA3", "utf8")); // 8 bytes，模拟已存在且被打开的文件
   const plan = {
-    downloads: [{ path: "note.md", size: NEW.length, sha256: null }],
+    downloads: [{ path: "note.md", size: NEW.length, sha256: null, mtime: MTIME }],
     uploads: [],
     deleteLocal: [],
     deleteRemote: [],
@@ -744,4 +751,144 @@ test("拉取下载原地覆盖：不删除目标文件（避免 Obsidian 关闭�
   assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
   assert.equal(files.get("note.md").toString("utf8"), "NEWDATA3");
   assert.ok(!removed.includes("note.md"), "目标文件不应被 remove（否则打开的标签会被关闭重开）");
+  assert.deepEqual(setMtimes, [["note.md", MTIME]], "原地覆盖后应把本地 mtime 设为远端 FileEntry.mtime");
+});
+
+test("拉取大文件走 rename 路径后也把本地 mtime 设为远端 FileEntry.mtime", async () => {
+  const BIG = 64 * 1024 * 1024 + 1;
+  const MTIME = 1797579241000;
+  const files = new Map();
+  const setMtimes = [];
+  const removed = [];
+  const chunk = new ArrayBuffer(1024 * 1024);
+  const adapter = {
+    async exists(p) { return files.has(p); },
+    async stat(p) { const f = files.get(p); return f ? { type: "file", size: f.size, mtime: f.mtime || 0, ctime: 0 } : null; },
+    async readBinary() { throw new Error("大文件分支不应 readBinary 整个文件"); },
+    async writeBinary(p, data) { files.set(p, { size: data.byteLength, mtime: 0 }); },
+    async appendBinary(p, data) { files.get(p).size += data.byteLength; },
+    async setMtime(p, mtimeMs) { setMtimes.push([p, mtimeMs]); files.get(p).mtime = mtimeMs; },
+    async mkdir() {},
+    async remove(p) { removed.push(p); files.delete(p); },
+    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
+  };
+  const downloader = {
+    async downloadFile(_path, size, onChunk) {
+      let offset = 0;
+      while (offset < size) {
+        const len = Math.min(chunk.byteLength, size - offset);
+        await onChunk({ chunk: len === chunk.byteLength ? chunk : chunk.slice(0, len), offset });
+        offset += len;
+      }
+      return { fileSha: null, bytes: offset };
+    },
+  };
+  const plan = {
+    downloads: [{ path: "big.bin", size: BIG, sha256: null, mtime: MTIME }],
+    uploads: [],
+    deleteLocal: [],
+    deleteRemote: [],
+    conflicts: [],
+    skipped: [],
+    unchanged: 0,
+  };
+  const res = await applyPullPlan(adapter, downloader, plan, emptyBaseline(), { tmpDir: ".tmp", remoteEntries: [] });
+  assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
+  assert.equal(files.get("big.bin").size, BIG);
+  assert.deepEqual(setMtimes, [["big.bin", MTIME]], "rename 分支成功后也要回写 mtime");
+  assert.ok(!removed.includes("big.bin"), "原本不存在的大文件不应被 remove");
+});
+
+test("setMtime 失败：单个文件报错但不阻断后续下载", async () => {
+  const root = makeTempDir("lan-mtime-fail-");
+  const base = createNodeAdapter(root);
+  const adapter = {
+    ...base,
+    async setMtime(p, mtimeMs) {
+      if (p === "bad.md") throw new Error("EPERM simulated");
+      return base.setMtime(p, mtimeMs);
+    },
+  };
+  const contents = new Map([
+    ["bad.md", Buffer.from("bad")],
+    ["good.md", Buffer.from("good")],
+  ]);
+  const downloader = {
+    async downloadFile(p, size, onChunk) {
+      const buf = contents.get(p);
+      await onChunk({ chunk: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), offset: 0 });
+      return { fileSha: null, bytes: size };
+    },
+  };
+  const plan = {
+    downloads: [
+      { path: "bad.md", size: 3, sha256: null, mtime: 1797579241000 },
+      { path: "good.md", size: 4, sha256: null, mtime: 1797579241001 },
+    ],
+    uploads: [],
+    deleteLocal: [],
+    deleteRemote: [],
+    conflicts: [],
+    skipped: [],
+    unchanged: 0,
+  };
+  const res = await applyPullPlan(adapter, downloader, plan, emptyBaseline(), { tmpDir: ".tmp", remoteEntries: [] });
+  assert.equal(res.errors.length, 1, "mtime 回写失败必须可见，不能静默");
+  assert.equal(res.errors[0].path, "bad.md");
+  assert.match(res.errors[0].message, /mtime 回写失败/);
+  assert.deepEqual(res.appliedDownloads.map((x) => x.path), ["good.md"], "其它文件继续成功");
+  assert.equal(fs.readFileSync(path.join(root, "bad.md"), "utf8"), "bad", "内容已写盘，不因 mtime 失败回滚");
+  assert.equal(Math.trunc(fs.statSync(path.join(root, "good.md")).mtimeMs), 1797579241001);
+});
+
+test("缺少 setMtime 的旧/移动端适配器下载仍成功（优雅跳过）", async () => {
+  const root = makeTempDir("lan-mtime-legacy-");
+  const adapter = createNodeAdapter(root);
+  delete adapter.setMtime;
+  const data = Buffer.from("legacy");
+  const downloader = {
+    async downloadFile(_p, _size, onChunk) {
+      await onChunk({ chunk: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), offset: 0 });
+      return { fileSha: null, bytes: data.length };
+    },
+  };
+  const plan = {
+    downloads: [{ path: "legacy.md", size: data.length, sha256: null, mtime: 1797579241000 }],
+    uploads: [],
+    deleteLocal: [],
+    deleteRemote: [],
+    conflicts: [],
+    skipped: [],
+    unchanged: 0,
+  };
+  const res = await applyPullPlan(adapter, downloader, plan, emptyBaseline(), { tmpDir: ".tmp", remoteEntries: [] });
+  assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
+  assert.deepEqual(res.appliedDownloads.map((x) => x.path), ["legacy.md"]);
+  assert.equal(fs.readFileSync(path.join(root, "legacy.md"), "utf8"), "legacy");
+});
+
+test("端到端：真实文件系统下载后 mtime 等于远端 FileEntry.mtime", async () => {
+  const remoteRoot = makeTempDir("lan-remote-mtime-");
+  const localRoot = makeTempDir("lan-local-mtime-");
+  const REMOTE_MTIME_SEC = 1700000000;
+  writeFile(remoteRoot, "mtime-note.md", "mtime content", REMOTE_MTIME_SEC);
+  const handle = await createSyncServer({
+    port: 39331,
+    token: TOKEN,
+    uploadDir: path.join(remoteRoot, ".tmp-upload"),
+    vaultDir: remoteRoot,
+    ignore: IGNORE,
+    log: () => {},
+  });
+  try {
+    const base = `http://127.0.0.1:${handle.port}`;
+    const { plan, result } = await pullOnce(base, localRoot);
+    const entry = plan.downloads.find((d) => d.path === "mtime-note.md");
+    assert.ok(entry);
+    assert.equal(entry.mtime, REMOTE_MTIME_SEC * 1000);
+    assert.equal(result.errors.length, 0, JSON.stringify(result.errors));
+    assert.equal(Math.trunc(fs.statSync(path.join(localRoot, "mtime-note.md")).mtimeMs), entry.mtime);
+  } finally {
+    await handle.close();
+  }
 });

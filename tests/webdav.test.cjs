@@ -290,6 +290,7 @@ function makeNodeAdapter(root) {
     async readBinary(p) { const b = fs.readFileSync(abs(p)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); },
     async writeBinary(p, data) { fs.mkdirSync(path.dirname(abs(p)), { recursive: true }); fs.writeFileSync(abs(p), Buffer.from(data)); },
     async appendBinary(p, data) { fs.appendFileSync(abs(p), Buffer.from(data)); },
+    async setMtime(p, mtimeMs) { const time = new Date(mtimeMs); fs.utimesSync(abs(p), time, time); },
     async mkdir(p) { fs.mkdirSync(abs(p), { recursive: true }); },
     async remove(p) { fs.rmSync(abs(p), { force: true, recursive: true }); },
     async rename(from, to) { fs.mkdirSync(path.dirname(abs(to)), { recursive: true }); fs.renameSync(abs(from), abs(to)); },

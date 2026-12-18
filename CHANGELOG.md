@@ -2,6 +2,12 @@
 
 本插件（LAN Sync · 局域网同步）的版本变更记录。按版本倒序；具体日期以 Git 提交为准。
 
+## [0.8.6]
+
+### 修复
+- **修复 WebDAV 下载后本地 mtime 丢失**：`applyPullPlan` 在小文件原地覆盖和大文件 rename 两种下载成功路径后，把本地文件 mtime 回写为远端 `FileEntry.mtime`（桌面端通过 FileSystemAdapter + `fs.promises.utimes`；不支持该能力的移动端 adapter 自动跳过）。
+- 新增回归测试：小文件原地覆盖、大文件 rename、`setMtime` 失败单文件报错但不阻断后续、旧 adapters 优雅跳过、真实文件系统端到端 mtime。
+
 ## [0.8.5]
 
 ### 修复

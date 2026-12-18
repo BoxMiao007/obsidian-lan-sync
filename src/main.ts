@@ -23,13 +23,45 @@ import { buildManifest } from "./core/manifest";
 import type { HashCacheEntry } from "./core/manifest";
 import { planSync, planHasWork, summarizePlan, type SyncPlan, type ConflictItem } from "./core/plan";
 import { emptyBaseline, type Baseline, type FileEntry } from "./core/types";
-import { applyPullPlan, applyPushPlan, applyConflictChoice, applyKeepBothLocalWins } from "./core/engine";
+import {
+  applyPullPlan,
+  applyPushPlan,
+  applyConflictChoice,
+  applyKeepBothLocalWins,
+  type EngineAdapter,
+} from "./core/engine";
 import { HttpRemote, type SyncRemote } from "./net/remote";
 import { createWebDavRemote } from "./net/webdav";
 import type { RemoteCacheEntry } from "./net/webdav-protocol";
 import type { IgnoreConfig } from "./core/ignore";
 import { isIgnored, normalizeVaultPath } from "./core/ignore";
 import { SelfWriteGuard } from "./core/self-write";
+
+/**
+ * 给桌面端 FileSystemAdapter 补上可选的 mtime 回写能力。
+ * 移动端没有 Node fs，返回原 adapter，applyPullPlan 会跳过 setMtime。
+ */
+function withFileMtimeRestore(adapter: any): EngineAdapter {
+  if (!Platform.isDesktopApp || typeof adapter.getBasePath !== "function") return adapter as EngineAdapter;
+  if (typeof adapter.setMtime === "function") return adapter as EngineAdapter;
+  const basePath = adapter.getBasePath();
+  if (!basePath) return adapter as EngineAdapter;
+  const nodePath: typeof import("node:path") = require("node:path");
+  const nodeFs: typeof import("node:fs") = require("node:fs");
+  return new Proxy(adapter, {
+    get(target, prop) {
+      if (prop === "setMtime") {
+        return async (vaultPath: string, mtimeMs: number): Promise<void> => {
+          const fullPath = nodePath.join(basePath, vaultPath);
+          const time = new Date(mtimeMs);
+          await nodeFs.promises.utimes(fullPath, time, time);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as EngineAdapter;
+}
 
 export default class LanSyncPlugin extends Plugin {
   settings!: LanSyncSettings;
@@ -912,7 +944,7 @@ export default class LanSyncPlugin extends Plugin {
     remoteEntries: FileEntry[],
     baseline: Baseline
   ): Promise<SyncOutcome> {
-    const adapter: any = this.app.vault.adapter;
+    const adapter: EngineAdapter = withFileMtimeRestore(this.app.vault.adapter);
     const progress = new Notice("开始同步…", 0);
     this.applying = true;
     let lastTick = 0;
